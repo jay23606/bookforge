@@ -1,3 +1,9 @@
+import os
+
+import pytest
+
+from app import jsonfile
+from app.projects import store
 from tests.fixtures import DE_PARAGRAPHS, make_epub, make_pdf
 
 
@@ -60,3 +66,35 @@ def test_unreadable_pdf_is_rejected(client, project):
     bad = client.post(f"/api/projects/{slug}/script", files=[("files", ("x.pdf", b"%PDF kaputt"))])
     assert bad.status_code == 400
     assert bad.json()["detail"]["code"] == "library.unreadable"
+
+
+def test_interrupted_script_upload_keeps_the_previous_script(client, project, monkeypatch):
+    slug = project["slug"]
+    response = client.post(
+        f"/api/projects/{slug}/script",
+        files=[("files", ("Kapitel.md", "Alter Text.".encode()))],
+    )
+    assert response.status_code == 201
+
+    real_fdopen = os.fdopen
+
+    def failing_fdopen(fd, *args, **kwargs):
+        # The write stops halfway, as on a full disk or a refused cloud-folder write.
+        file = real_fdopen(fd, *args, **kwargs)
+        real_write = file.write
+
+        def half_write(text):
+            real_write(text[: len(text) // 2])
+            raise OSError("disk full")
+
+        file.write = half_write
+        return file
+
+    monkeypatch.setattr(jsonfile.os, "fdopen", failing_fdopen)
+    with pytest.raises(OSError):
+        store.save_script_file(slug, "Kapitel.md", "Neuer, längerer Text.".encode())
+    monkeypatch.undo()
+
+    assert store.read_script_file(slug, "Kapitel.md") == "Alter Text."
+    script_dir = store.project_dir(slug) / store.SCRIPT_DIR
+    assert list(script_dir.glob("*.tmp")) == []
